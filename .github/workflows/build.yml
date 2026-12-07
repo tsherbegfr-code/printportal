@@ -20,4 +20,4 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ghcr.io/${{ github.repository_owner }}/printportal:1.1.0
+          tags: ghcr.io/${{ github.repository_owner }}/printportal:1.1.1
