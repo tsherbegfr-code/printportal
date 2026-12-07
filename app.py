@@ -182,11 +182,16 @@ def list_printers():
 LPADMIN = shutil.which("lpadmin") or "/usr/sbin/lpadmin"
 ADMIN_SOCK = os.environ.get("CUPS_ADMIN_SERVER", "/run/cups/cups.sock")
 
+def cups_env():
+    """Passe par le socket local de CUPS s'il existe : CUPS y reconnaît le conteneur sans mot de passe."""
+    env = dict(os.environ)
+    if os.path.exists(ADMIN_SOCK): env["CUPS_SERVER"] = ADMIN_SOCK
+    return env
+
 def cups_admin(*args):
     """Lance lpadmin par le socket local de CUPS (dossier partagé entre les deux conteneurs) :
     pas de mot de passe ni de HTTPS à gérer. Renvoie (ok, message)."""
-    env = dict(os.environ)
-    if os.path.exists(ADMIN_SOCK): env["CUPS_SERVER"] = ADMIN_SOCK
+    env = cups_env()
     try:
         r = subprocess.run([LPADMIN, *args], capture_output=True, text=True, timeout=90,
                            stdin=subprocess.DEVNULL, env=env)
@@ -700,10 +705,12 @@ def home():
             if (ext in IMAGES or ext in ("jpg", "jpeg", "png")) and request.form.get("fit"): opts += ["-o", "fit-to-page"]
             safe_name = re.sub(r"[^\w.\- ]", "_", f.filename)[:80]
             title = f"{g.user['username']} - {safe_name}"
-            # -U = nom d'utilisateur dans l'historique CUPS/imprimante (voir README)
-            cmd = ["lp", "-d", printer(), "-U", g.user["username"], "-t", title, "-n", str(copies)] + opts + [path]
+            # Pas de -U : avec un autre nom, lp ne peut pas s'authentifier ("lp: Unauthorized").
+            # Le nom du compte du portail reste visible dans le titre de la tâche.
+            cmd = ["lp", "-d", printer(), "-t", title, "-n", str(copies)] + opts + [path]
             try:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=cups_env(),
+                                   stdin=subprocess.DEVNULL)
                 m = re.search(r"request id is (\S+)", r.stdout)
                 err = None if m else (r.stderr.strip() or "Échec lp")
             except (OSError, subprocess.TimeoutExpired):
