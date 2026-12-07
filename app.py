@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """PrintPortal - portail d'impression web pour Canon MAXIFY MB2150 via CUPS."""
-import atexit, gzip, hashlib, os, queue, re, secrets, shutil, signal, sqlite3, subprocess
+import atexit, base64, gzip, hashlib, os, queue, re, secrets, shutil, signal, sqlite3, subprocess
 import tempfile, threading, time, uuid
 from datetime import datetime
 from functools import lru_cache, wraps
@@ -286,10 +286,11 @@ def sweep():
 # ---------- UI ----------
 BASE_HTML = """<!doctype html><html lang="fr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>PrintPortal</title>
+<link rel="icon" type="image/png" href="{{ logo_url }}"><link rel="apple-touch-icon" href="{{ logo_url }}">
 <link rel="stylesheet" href="{{ css_url }}">
 <script type="speculationrules">{"prefetch":[{"where":{"selector_matches":"nav a"},"eagerness":"moderate"}]}</script>
 </head><body>
-<header><div class="w"><a class="logo" href="/">PrintPortal<small>pour Canon MAXIFY</small></a><div class="sp"></div>
+<header><div class="w"><a class="logo" href="/"><img src="{{ logo_url }}" alt="" width="34" height="34">PrintPortal<small>pour Canon MAXIFY</small></a><div class="sp"></div>
 {% if user %}<span class="who">{{ user.username }}{% if user.is_admin %} <span class="pill" style="color:#fff;background:rgba(0,0,0,.25);border-color:transparent">admin</span>{% endif %}</span>
 <form method="post" action="{{ url_for('logout') }}" style="margin:0"><input type="hidden" name="csrf" value="{{ csrf() }}" style="display:none"><button class="s">Déconnexion</button></form>{% endif %}</div></header>
 {% if user %}<nav><div class="w">
@@ -333,6 +334,7 @@ body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.5 "Helvetica Neue
 header{background:var(--ac);color:#fff;padding-top:env(safe-area-inset-top,0px)}
 header .w{display:flex;align-items:center;gap:14px;min-height:58px}
 .logo{font-size:24px;font-weight:800;font-style:italic;letter-spacing:-.8px;color:#fff;text-decoration:none}
+.logo{display:inline-flex;align-items:center;gap:10px}.logo img{border-radius:8px;display:block}
 .logo small{font:400 12px/1 "Helvetica Neue",Arial,sans-serif;font-style:normal;letter-spacing:0;margin-left:10px;opacity:.85}
 .sp{flex:1}.who{font-size:13px;white-space:nowrap}
 header button,header button.s{background:transparent;color:#fff;border:1px solid rgba(255,255,255,.7);padding:6px 12px;font-size:13px}
@@ -578,9 +580,12 @@ fetch('/status').then(r => r.json()).then(j => {
 })();
 """
 
+LOGO_PNG = base64.b64decode(
+    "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")
+
 ASSETS = {}
 def asset(name, content, mime):
-    data = content.encode()
+    data = content if isinstance(content, bytes) else content.encode()
     stem, ext = name.split(".")
     path = f"{stem}.{hashlib.sha256(data).hexdigest()[:10]}.{ext}"   # change si le contenu change
     ASSETS[path] = (data, mime)
@@ -589,7 +594,8 @@ def asset(name, content, mime):
 app.jinja_env.globals.update(
     css_url=asset("app.css", CSS, "text/css"),
     js_url=asset("app.js", APP_JS, "text/javascript"),
-    preview_url=asset("preview.js", PREVIEW_SCRIPT, "text/javascript"))
+    preview_url=asset("preview.js", PREVIEW_SCRIPT, "text/javascript"),
+    logo_url=asset("logo.png", LOGO_PNG, "image/png"))
 
 @app.get("/a/<path>")
 def static_asset(path):
@@ -634,7 +640,7 @@ def login():
             n = fails.get(ip, (0, 0))[0] + 1
             fails[ip] = (n, datetime.now().timestamp())
             flash("Identifiants incorrects.", "error")
-    return page("""<div class="card login"><h3>Connexion</h3><div class="b"><form method="post">""" + hidden() + """
+    return page("""<div class="card login"><div style="text-align:center;padding:18px 0 0"><img src="{{ logo_url }}" alt="PrintPortal" width="72" height="72" style="border-radius:16px"></div><h3>Connexion</h3><div class="b"><form method="post">""" + hidden() + """
 <label>Utilisateur</label><input name="username" autofocus required><br><br>
 <label>Mot de passe</label><input name="password" type="password" required><br><br>
 <button style="width:100%">Se connecter</button></form></div></div>""")
