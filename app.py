@@ -85,6 +85,7 @@ def init_db():
       filename TEXT, cups_id TEXT, copies INTEGER, options TEXT, created TEXT, error TEXT);
     CREATE INDEX IF NOT EXISTS jobs_user_created ON jobs(user_id, created);
     CREATE INDEX IF NOT EXISTS jobs_user_id ON jobs(user_id, id);
+    CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
     PRAGMA journal_mode=WAL;
     """)
     if not c.execute("SELECT 1 FROM users WHERE username=?", (ADMIN_USER,)).fetchone():
@@ -145,16 +146,55 @@ def cups(*args):
     cups_cache[args] = (time.monotonic(), out)
     return out
 
+def printer():
+    """Imprimante utilisée par le portail : celle choisie par l'admin, sinon la variable PRINTER."""
+    if "printer" not in g:
+        r = db().execute("SELECT value FROM settings WHERE key='printer'").fetchone()
+        g.printer = r["value"] if r else PRINTER
+    return g.printer
+
+def set_printer(name):
+    db().execute("INSERT INTO settings(key,value) VALUES('printer',?) "
+                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (name,))
+    db().commit()
+    g.printer = name
+
+def state_label(text):
+    if "idle" in text: return "Prête"
+    if "printing" in text: return "Impression en cours"
+    if "disabled" in text: return "Désactivée"
+    return "inconnu"
+
 def printer_status():
-    out = cups("lpstat", "-p", PRINTER)
-    st = "inconnu"
-    if "idle" in out: st = "Prête"
-    elif "printing" in out: st = "Impression en cours"
-    elif "disabled" in out: st = "Désactivée"
-    return st, out.strip()
+    out = cups("lpstat", "-p", printer())
+    return state_label(out), out.strip()
 
 def active_jobs():
-    return set(re.findall(r"^(\S+)\s", cups("lpstat", "-W", "not-completed", "-o", PRINTER), re.M))
+    return set(re.findall(r"^(\S+)\s", cups("lpstat", "-W", "not-completed", "-o", printer()), re.M))
+
+def list_printers():
+    """[(nom, état, adresse)] des imprimantes connues de CUPS."""
+    uris = dict(re.findall(r"^device for (\S+): (.*)$", cups("lpstat", "-v"), re.M))
+    out = cups("lpstat", "-p")
+    return [(m.group(1), state_label(m.group(2)), uris.get(m.group(1), ""))
+            for m in re.finditer(r"^printer (\S+) (.*?)(?=^printer |\Z)", out, re.M | re.S)]
+
+LPADMIN = shutil.which("lpadmin") or "/usr/sbin/lpadmin"
+ADMIN_SOCK = os.environ.get("CUPS_ADMIN_SERVER", "/run/cups/cups.sock")
+
+def cups_admin(*args):
+    """Lance lpadmin par le socket local de CUPS (dossier partagé entre les deux conteneurs) :
+    pas de mot de passe ni de HTTPS à gérer. Renvoie (ok, message)."""
+    env = dict(os.environ)
+    if os.path.exists(ADMIN_SOCK): env["CUPS_SERVER"] = ADMIN_SOCK
+    try:
+        r = subprocess.run([LPADMIN, *args], capture_output=True, text=True, timeout=90,
+                           stdin=subprocess.DEVNULL, env=env)
+        ok, msg = r.returncode == 0, (r.stderr or r.stdout).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        ok, msg = False, "lpadmin n'a pas répondu (%s)." % type(e).__name__
+    cups_cache.clear()
+    return ok, msg[:300]
 
 
 # ---------- conversion ----------
@@ -256,7 +296,8 @@ BASE_HTML = """<!doctype html><html lang="fr"><head><meta charset="utf-8">
 <a href="{{ url_for('home') }}" class="{{ 'on' if page=='home' }}">Imprimer</a>
 <a href="{{ url_for('history') }}" class="{{ 'on' if page=='history' }}">Historique</a>
 {% if user.is_admin %}<a href="{{ url_for('admin') }}" class="{{ 'on' if page=='admin' }}">Utilisateurs</a>
-<a href="{{ url_for('alljobs') }}" class="{{ 'on' if page=='alljobs' }}">Toutes les tâches</a>{% endif %}
+<a href="{{ url_for('alljobs') }}" class="{{ 'on' if page=='alljobs' }}">Toutes les tâches</a>
+<a href="{{ url_for('printers') }}" class="{{ 'on' if page=='printers' }}">Imprimantes</a>{% endif %}
 <a href="{{ url_for('password') }}" class="{{ 'on' if page=='pw' }}">Mot de passe</a></div></nav>{% endif %}
 <main class="w">{% for c,m in get_flashed_messages(with_categories=true) %}<div class="flash {{ c }}">{{ m }}</div>{% endfor %}
 {{ body|safe }}</main>
@@ -648,7 +689,7 @@ def home():
             safe_name = re.sub(r"[^\w.\- ]", "_", f.filename)[:80]
             title = f"{g.user['username']} - {safe_name}"
             # -U = nom d'utilisateur dans l'historique CUPS/imprimante (voir README)
-            cmd = ["lp", "-d", PRINTER, "-U", g.user["username"], "-t", title, "-n", str(copies)] + opts + [path]
+            cmd = ["lp", "-d", printer(), "-U", g.user["username"], "-t", title, "-n", str(copies)] + opts + [path]
             try:
                 r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
                 m = re.search(r"request id is (\S+)", r.stdout)
@@ -663,7 +704,7 @@ def home():
             flash(("Envoyé à l'imprimante : " + m.group(1)) if m else "Erreur : " + err, "ok" if m else "error")
             return redirect(url_for("home"))
     return page("""
-<div class="hero"><div><small>Imprimante connectée</small><h1>Canon MAXIFY MB2150</h1></div><span class="st">● Vérification…</span></div>
+<div class="hero"><div><small>Imprimante connectée</small><h1>{{ pname }}</h1></div><span class="st">● Vérification…</span></div>
 <form class="printform" method="post" enctype="multipart/form-data">""" + hidden() + """
 <div class="card"><h3>Nouvelle impression</h3><div class="b">
 <div class="drop"><input type="file" name="file" accept="{{ accept }}" required><br><small>PDF, Word, Excel, PowerPoint, OpenDocument, images, texte · 25 Mo max</small></div><br>
@@ -676,7 +717,7 @@ def home():
 <div><label>Pages (ex: 1-3,5)</label><input name="pages" placeholder="toutes"></div>
 </div><br><label><input type="checkbox" name="fit" checked style="width:auto"> Ajuster les images à la page</label><br>
 <button>🖨️ Imprimer</button></div></div>
-<div class="card" id="pvcard" hidden><h3>Aperçu</h3><div class="b"><p id="pvinfo" style="margin-top:0;color:var(--mu)" aria-live="polite"></p><div class="pv" id="pv"></div></div></div></form>""" + PREVIEW_JS, "home", accept=ACCEPT,
+<div class="card" id="pvcard" hidden><h3>Aperçu</h3><div class="b"><p id="pvinfo" style="margin-top:0;color:var(--mu)" aria-live="polite"></p><div class="pv" id="pv"></div></div></div></form>""" + PREVIEW_JS, "home", pname=printer().replace("_", " "), accept=ACCEPT,
                 convert=sorted(OFFICE | IMAGES), text=sorted(TEXT | {"txt"}))
 
 @app.get("/status")
@@ -748,6 +789,49 @@ def admin():
 {% if u.id != user.id %}<form method="post" style="display:inline">""" + hidden() + """<input type="hidden" name="uid" value="{{ u.id }}">
 <button class="s" name="action" value="reset">Réinit. mdp</button> <button class="s" name="action" value="toggle">{{ 'Désactiver' if u.active else 'Activer' }}</button>
 <button class="d" name="action" value="delete" onclick="return confirm('Supprimer ?')">Supprimer</button></form>{% endif %}</td></tr>{% endfor %}</table></div>""", "admin", users=users)
+
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}")
+HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,251}")
+
+@app.route("/printers", methods=["GET", "POST"])
+@login_required(admin=True)
+def printers():
+    if request.method == "POST":
+        a, known = request.form.get("action"), {p[0] for p in list_printers()}
+        if a == "add":
+            name = request.form.get("name", "").strip().replace(" ", "_")
+            host = request.form.get("host", "").strip()
+            if not NAME_RE.fullmatch(name): flash("Nom invalide (lettres, chiffres, _ et -, 40 caractères max).", "error")
+            elif not HOST_RE.fullmatch(host): flash("Adresse IP ou nom d'hôte invalide.", "error")
+            elif name in known: flash("Une imprimante porte déjà ce nom.", "error")
+            else:
+                # IPP Everywhere : pas de pilote à installer, CUPS interroge l'imprimante
+                ok, msg = cups_admin("-p", name, "-E", "-v", "ipp://%s/ipp/print" % host, "-m", "everywhere")
+                if ok:
+                    if request.form.get("use") or printer() not in known: set_printer(name)
+                    flash("Imprimante « %s » ajoutée." % name, "ok")
+                else:
+                    flash("Échec de l'ajout : " + (msg or "CUPS a refusé la commande."), "error")
+        elif a in ("use", "delete") and request.form.get("name") in known:
+            name = request.form["name"]
+            if a == "use":
+                set_printer(name); flash("« %s » est maintenant l'imprimante du portail." % name, "ok")
+            else:
+                ok, msg = cups_admin("-x", name)
+                flash("Imprimante « %s » supprimée." % name if ok else "Échec : " + msg, "ok" if ok else "error")
+        return redirect(url_for("printers"))
+    return page("""<div class="card"><h3>Ajouter une imprimante</h3><div class="b">
+<form method="post" class="grid" style="align-items:end">""" + hidden() + """<input type="hidden" name="action" value="add">
+<div><label>Nom</label><input name="name" placeholder="Canon_MB2150" maxlength="40" required></div>
+<div><label>Adresse IP de l'imprimante</label><input name="host" placeholder="192.168.1.50" required></div>
+<div><label><input type="checkbox" name="use" checked style="width:auto"> Utiliser pour le portail</label><button>Ajouter</button></div></form>
+<p style="color:var(--mu);margin-bottom:0">L'imprimante doit être allumée et sur le même réseau que ton serveur. Elle est ajoutée en mode « IPP Everywhere » (sans pilote).</p></div></div>
+<div class="card"><h3>Imprimantes</h3><table><tr><th>Nom</th><th>Adresse</th><th>État</th><th></th></tr>
+{% for p in printers %}<tr><td>{{ p[0] }}{% if p[0] == active %} <span class="pill">active</span>{% endif %}</td><td>{{ p[2] }}</td><td>{{ p[1] }}</td><td>
+<form method="post" style="display:inline">""" + hidden() + """<input type="hidden" name="name" value="{{ p[0] }}">
+{% if p[0] != active %}<button class="s" name="action" value="use">Utiliser</button> {% endif %}<button class="d" name="action" value="delete" onclick="return confirm('Supprimer ?')">Supprimer</button></form></td></tr>
+{% else %}<tr><td colspan="4" style="color:var(--mu)">Aucune imprimante.</td></tr>{% endfor %}</table></div>""",
+                "printers", printers=list_printers(), active=printer())
 
 init_db()
 threading.Thread(target=sweep, daemon=True).start()
